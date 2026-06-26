@@ -1,0 +1,35 @@
+[package]
+name = "ignis"
+version = "0.1.0"
+edition = "2021"
+description = "A from-scratch LLM inference engine with a tensor-graph compiler"
+license = "MIT"
+repository = "https://github.com/arya51-ai/ignis"
+readme = "README.md"
+keywords = ["llm", "inference", "transformer", "compiler", "gguf"]
+categories = ["science", "command-line-utilities"]
+
+[[bin]]
+name = "ignis"
+path = "src/main.rs"
+
+[lib]
+name = "ignis"
+path = "src/lib.rs"
+
+[dependencies]
+# Memory-map the model file so we never copy gigabytes of weights into the heap.
+memmap2 = "0.9"
+# Backtracking regex engine. Used *only* for the GPT-2/Qwen pre-tokenizer split,
+# whose pattern relies on look-ahead (`\s+(?!\S)`) that linear-time engines reject.
+# Everything below the tokenizer split - BPE merging, the tensor math, the graph
+# compiler - is implemented from scratch with no third-party help.
+fancy-regex = "0.13"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+[dev-dependencies]

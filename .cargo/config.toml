@@ -1,0 +1,4 @@
+# Build for the host CPU so the matmul/dot kernels get the full NEON/AVX width and
+# the autovectorizer is allowed to use every instruction the local chip supports.
+[build]
+rustflags = ["-C", "target-cpu=native"]
