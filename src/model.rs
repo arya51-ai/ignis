@@ -37,24 +37,46 @@ impl Config {
 
         let n_embd = need("embedding_length")? as usize;
         let n_head = need("attention.head_count")? as usize;
+        let n_kv = need("attention.head_count_kv")? as usize;
+        let n_layer = need("block_count")? as usize;
+        let n_ff = need("feed_forward_length")? as usize;
+        let ctx = need("context_length")? as usize;
         let vocab = g
             .tensor_info("token_embd.weight")
             .and_then(|t| t.dims.get(1).copied())
             .ok_or("cannot determine vocab size from token_embd.weight")? as usize;
 
+        // Reject malformed metadata before it reaches a divide-by-zero (n_head),
+        // a bad head grouping, or an overflowing allocation. Limits are generous
+        // but finite so a hostile GGUF can't ask for terabytes of buffers.
+        if n_head == 0 || n_embd == 0 || n_embd % n_head != 0 {
+            return Err(format!("invalid n_embd/n_head ({n_embd}/{n_head})"));
+        }
+        if n_kv == 0 || n_kv > n_head || n_head % n_kv != 0 {
+            return Err(format!("invalid n_kv ({n_kv}) for n_head {n_head}"));
+        }
+        for (name, v) in [("n_layer", n_layer), ("n_ff", n_ff), ("vocab", vocab), ("ctx", ctx)] {
+            if v == 0 {
+                return Err(format!("{name} must be > 0"));
+            }
+        }
+        if n_embd > 1 << 20 || n_layer > 1 << 16 || ctx > 1 << 24 || vocab > 1 << 24 {
+            return Err("model hyperparameters exceed sane limits".into());
+        }
+
         Ok(Config {
             n_embd,
-            n_layer: need("block_count")? as usize,
+            n_layer,
             n_head,
-            n_kv: need("attention.head_count_kv")? as usize,
+            n_kv,
             head_dim: n_embd / n_head,
-            n_ff: need("feed_forward_length")? as usize,
+            n_ff,
             vocab,
             eps: g
                 .get_f32(&key("attention.layer_norm_rms_epsilon"))
                 .unwrap_or(1e-6),
             rope_theta: g.get_f32(&key("rope.freq_base")).unwrap_or(10000.0),
-            ctx: need("context_length")? as usize,
+            ctx,
         })
     }
 }

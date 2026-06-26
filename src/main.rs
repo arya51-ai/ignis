@@ -167,6 +167,7 @@ fn generate(
         cur = sampler.sample(logits);
     }
     if stream {
+        let _ = out.write_all(decoder.flush().as_bytes());
         let _ = out.write_all(b"\n");
         let _ = out.flush();
     }
@@ -277,8 +278,8 @@ fn cmd_bench(rest: &[String]) -> Result<(), String> {
         println!(
             "{:<12} {:>14.1} {:>14.1}",
             "graph",
-            prompt_ids.len() as f64 / pf,
-            gn as f64 / gen
+            prompt_ids.len() as f64 / pf.max(1e-9),
+            gn as f64 / gen.max(1e-9)
         );
     }
     // Imperative reference engine.
@@ -289,8 +290,8 @@ fn cmd_bench(rest: &[String]) -> Result<(), String> {
         println!(
             "{:<12} {:>14.1} {:>14.1}",
             "imperative",
-            prompt_ids.len() as f64 / pf,
-            gn as f64 / gen
+            prompt_ids.len() as f64 / pf.max(1e-9),
+            gn as f64 / gen.max(1e-9)
         );
     }
 

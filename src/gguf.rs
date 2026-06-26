@@ -155,7 +155,7 @@ impl<'a> Reader<'a> {
     }
 
     fn string(&mut self) -> Result<String, String> {
-        let len = self.u64()? as usize;
+        let len = usize::try_from(self.u64()?).map_err(|_| "GGUF string length exceeds usize")?;
         let bytes = self.take(len)?;
         String::from_utf8(bytes.to_vec()).map_err(|e| format!("invalid UTF-8 in GGUF string: {e}"))
     }
@@ -174,8 +174,15 @@ impl<'a> Reader<'a> {
             8 => Value::String(self.string()?),
             9 => {
                 let elem_type = self.u32()?;
-                let count = self.u64()? as usize;
-                let mut items = Vec::with_capacity(count.min(1 << 20));
+                let count = self.u64()?;
+                // Cap the count up front so a hostile file can't drive a near-
+                // infinite loop (the per-element read would eventually hit EOF,
+                // but only after a very long spin on a large file).
+                if count > (1 << 28) {
+                    return Err(format!("GGUF array count too large: {count}"));
+                }
+                let count = count as usize;
+                let mut items = Vec::with_capacity(count.min(1 << 16));
                 for _ in 0..count {
                     items.push(self.value(elem_type)?);
                 }
@@ -246,6 +253,13 @@ impl Gguf {
             .get("general.alignment")
             .and_then(|v| v.as_u64())
             .unwrap_or(32) as usize;
+        // A zero or absurd alignment from a malformed file would panic align_up
+        // (divide by zero) or overflow; fall back to the spec default.
+        let alignment = if alignment == 0 || alignment > (1 << 20) {
+            32
+        } else {
+            alignment
+        };
         let data_offset = align_up(r.pos, alignment);
 
         Ok(Gguf {
@@ -293,7 +307,14 @@ impl Gguf {
 
     /// Borrow the raw bytes for one tensor out of the mmapped blob.
     pub fn tensor_bytes(&self, info: &TensorInfo) -> Result<&[u8], String> {
-        let n_elems: u64 = info.dims.iter().product();
+        // Checked element count: a crafted shape like [u64::MAX, 2] must not wrap
+        // to a small size and hand back a too-short slice for unsafe kernels.
+        let mut n_elems: u64 = 1;
+        for &d in &info.dims {
+            n_elems = n_elems
+                .checked_mul(d)
+                .ok_or_else(|| format!("tensor {} element count overflows", info.name))?;
+        }
         let (block_elems, block_bytes) = crate::tensor::ggml_block_layout(info.ggml_type)?;
         if n_elems % block_elems as u64 != 0 {
             return Err(format!(
@@ -301,9 +322,18 @@ impl Gguf {
                 info.name, n_elems, block_elems
             ));
         }
-        let n_bytes = (n_elems / block_elems as u64) as usize * block_bytes;
-        let start = self.data_offset + info.offset as usize;
-        let end = start + n_bytes;
+        let n_bytes_u64 = (n_elems / block_elems as u64)
+            .checked_mul(block_bytes as u64)
+            .ok_or_else(|| format!("tensor {} byte size overflows", info.name))?;
+        let n_bytes =
+            usize::try_from(n_bytes_u64).map_err(|_| format!("tensor {} too large", info.name))?;
+        let start = self
+            .data_offset
+            .checked_add(info.offset as usize)
+            .ok_or_else(|| format!("tensor {} offset overflows", info.name))?;
+        let end = start
+            .checked_add(n_bytes)
+            .ok_or_else(|| format!("tensor {} extent overflows", info.name))?;
         self.mmap
             .get(start..end)
             .ok_or_else(|| format!("tensor {} runs past end of file", info.name))

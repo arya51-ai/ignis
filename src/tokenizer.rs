@@ -288,6 +288,18 @@ impl StreamDecoder<'_> {
             }
         }
     }
+
+    /// Emit any bytes still buffered after the final token. If generation stops
+    /// mid-character these form an incomplete UTF-8 sequence; decode them lossily
+    /// rather than dropping them silently. Call once after the last `push`.
+    pub fn flush(&mut self) -> String {
+        if self.buf.is_empty() {
+            return String::new();
+        }
+        let out = String::from_utf8_lossy(&self.buf).into_owned();
+        self.buf.clear();
+        out
+    }
 }
 
 /// GPT-2's reversible byte_to_unicode table: maps all 256 byte values to printable

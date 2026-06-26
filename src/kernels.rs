@@ -22,8 +22,12 @@ fn num_threads() -> usize {
 /// so this is embarrassingly parallel with no synchronization on the hot path.
 pub fn matmul(w: &Tensor, x: &[f32], bias: Option<&[f32]>, y: &mut [f32]) {
     let rows = w.rows();
-    debug_assert_eq!(x.len(), w.ne0());
-    debug_assert_eq!(y.len(), rows);
+    // Real asserts (not debug-only): the dot kernels index `x` up to the weight's
+    // row length via unsafe NEON, so a shape mismatch from a malformed model must
+    // fault cleanly here rather than read out of bounds in release builds. The cost
+    // is two comparisons against thousands of flops per call.
+    assert_eq!(x.len(), w.ne0(), "matmul input width != weight row length");
+    assert_eq!(y.len(), rows, "matmul output length != weight row count");
 
     let nthreads = num_threads();
     // Tiny projections aren't worth the thread-spawn overhead; everything bigger

@@ -223,7 +223,12 @@ fn plan_memory(
         // Allocate the output first...
         alloc(op.output(), &mut slot_of, &mut slot_len, &mut free);
         // ...then release any inputs that die here (but never the pinned output).
-        for v in op.inputs() {
+        // Dedup first: an op may read the same value twice (e.g. Add{a:x, b:x}),
+        // and freeing its slot twice would corrupt the free list into aliasing.
+        let mut inputs = op.inputs();
+        inputs.sort_unstable();
+        inputs.dedup();
+        for v in inputs {
             if last_use[v] == i && v != output && slot_of[v] != usize::MAX {
                 free.push(slot_of[v]);
             }
@@ -278,5 +283,66 @@ mod tests {
         // 11 values, but a linear chain needs at most 2 live at once.
         assert!(plan.slot_len.len() <= 2, "slots = {}", plan.slot_len.len());
         assert!(plan.stats.planned_bytes < plan.stats.naive_bytes);
+    }
+
+    /// Assert the runtime's core invariant: any two values whose live ranges
+    /// overlap are placed in different slots (and so an op's output never aliases
+    /// a live input).
+    fn assert_no_coalive_aliasing(plan: &Plan) {
+        let n = plan.value_len.len();
+        let mut start = vec![isize::MAX; n];
+        let mut end = vec![isize::MIN; n];
+        let mut live = vec![false; n];
+        start[plan.input] = -1;
+        end[plan.input] = -1;
+        live[plan.input] = true;
+        for (i, op) in plan.ops.iter().enumerate() {
+            let o = op.output();
+            start[o] = i as isize;
+            end[o] = end[o].max(i as isize);
+            live[o] = true;
+            for v in op.inputs() {
+                end[v] = end[v].max(i as isize);
+            }
+        }
+        end[plan.output] = plan.ops.len() as isize; // pinned to the end
+
+        for u in 0..n {
+            if !live[u] {
+                continue;
+            }
+            for v in (u + 1)..n {
+                if !live[v] {
+                    continue;
+                }
+                let overlap = start[u] <= end[v] && start[v] <= end[u];
+                if overlap {
+                    assert_ne!(
+                        plan.slot_of[u], plan.slot_of[v],
+                        "co-live values {u} and {v} were assigned the same slot"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn planner_handles_repeated_operands() {
+        // Each Add reads the same value twice. The old planner freed the repeated
+        // operand's slot twice, corrupting the free list so two simultaneously
+        // live values later collided on one buffer. This graph reproduces it.
+        let mut b = Builder::new();
+        let x = b.value(8);
+        let y = b.value(8);
+        let a = b.value(8);
+        let c = b.value(8);
+        let out = b.value(8);
+        b.push(Op::Add { a: x, b: x, out: y });
+        b.push(Op::Add { a: y, b: y, out: a });
+        b.push(Op::Add { a: y, b: y, out: c });
+        b.push(Op::Add { a, b: c, out });
+        let g = b.finish(x, out);
+        let plan = compile(&g);
+        assert_no_coalive_aliasing(&plan);
     }
 }

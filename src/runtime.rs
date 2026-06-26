@@ -2,10 +2,12 @@
 //! shared buffer arena the memory planner laid out, dispatching the actual math to
 //! [`crate::kernels`].
 //!
-//! The planner guarantees every value an op touches lives in a distinct slot, so
-//! [`disjoint_mut`] can hand out several `&mut [f32]` into the arena at once
-//! without aliasing - the one place this crate reaches for `unsafe`, justified by
-//! that invariant (and checked with `debug_assert` in debug builds).
+//! The planner guarantees an op's output slot is distinct from each of its input
+//! slots, so [`out_and_ins`] can hand out one `&mut` output slice alongside several
+//! `&` input slices into the same arena without aliasing. Input slots *may* coincide
+//! with each other (an op reading the same value twice); that stays sound because
+//! the inputs are borrowed immutably. This is the one place the crate uses `unsafe`,
+//! justified by that planner invariant and checked with `debug_assert`.
 
 use crate::compiler::Plan;
 use crate::graph::Op;
@@ -70,27 +72,22 @@ impl<'a> GraphRuntime<'a> {
                 let wt = model.wtensor(w);
                 let bv = bias.map(|b| model.wvec(b));
                 let (lx, lo) = (self.value_len[x], self.value_len[out]);
-                let mut it = disjoint_mut(&mut self.arena, &[self.slot_of[out], self.slot_of[x]]);
-                let o = it.next().unwrap();
-                let xs = it.next().unwrap();
-                kernels::matmul(wt, &xs[..lx], bv, &mut o[..lo]);
+                let (o, ins) = out_and_ins(&mut self.arena, self.slot_of[out], &[self.slot_of[x]]);
+                kernels::matmul(wt, &ins[0][..lx], bv, &mut o[..lo]);
             }
             Op::RmsNorm { x, w, eps, out } => {
                 let wv = model.wvec(w);
                 let (lx, lo) = (self.value_len[x], self.value_len[out]);
-                let mut it = disjoint_mut(&mut self.arena, &[self.slot_of[out], self.slot_of[x]]);
-                let o = it.next().unwrap();
-                let xs = it.next().unwrap();
-                kernels::rmsnorm(&xs[..lx], wv, eps, &mut o[..lo]);
+                let (o, ins) = out_and_ins(&mut self.arena, self.slot_of[out], &[self.slot_of[x]]);
+                kernels::rmsnorm(&ins[0][..lx], wv, eps, &mut o[..lo]);
             }
             Op::RmsNormRaw { x, eps, out } => {
                 let (lx, lo) = (self.value_len[x], self.value_len[out]);
-                let mut it = disjoint_mut(&mut self.arena, &[self.slot_of[out], self.slot_of[x]]);
-                let o = it.next().unwrap();
-                let xs = it.next().unwrap();
+                let (o, ins) = out_and_ins(&mut self.arena, self.slot_of[out], &[self.slot_of[x]]);
+                let xs = ins[0];
                 let mut ss = 0.0f32;
-                for &val in &xs[..lx] {
-                    ss += val * val;
+                for &v in &xs[..lx] {
+                    ss += v * v;
                 }
                 let sc = 1.0 / (ss / lx as f32 + eps).sqrt();
                 for i in 0..lo {
@@ -100,18 +97,16 @@ impl<'a> GraphRuntime<'a> {
             Op::MulVec { x, w, out } => {
                 let wv = model.wvec(w);
                 let lo = self.value_len[out];
-                let mut it = disjoint_mut(&mut self.arena, &[self.slot_of[out], self.slot_of[x]]);
-                let o = it.next().unwrap();
-                let xs = it.next().unwrap();
+                let (o, ins) = out_and_ins(&mut self.arena, self.slot_of[out], &[self.slot_of[x]]);
+                let xs = ins[0];
                 for i in 0..lo {
                     o[i] = xs[i] * wv[i];
                 }
             }
             Op::Silu { x, out } => {
                 let lo = self.value_len[out];
-                let mut it = disjoint_mut(&mut self.arena, &[self.slot_of[out], self.slot_of[x]]);
-                let o = it.next().unwrap();
-                let xs = it.next().unwrap();
+                let (o, ins) = out_and_ins(&mut self.arena, self.slot_of[out], &[self.slot_of[x]]);
+                let xs = ins[0];
                 for i in 0..lo {
                     let s = xs[i];
                     o[i] = s / (1.0 + (-s).exp());
@@ -119,49 +114,39 @@ impl<'a> GraphRuntime<'a> {
             }
             Op::Mul { a, b, out } => {
                 let lo = self.value_len[out];
-                let mut it = disjoint_mut(
+                let (o, ins) = out_and_ins(
                     &mut self.arena,
-                    &[self.slot_of[out], self.slot_of[a], self.slot_of[b]],
+                    self.slot_of[out],
+                    &[self.slot_of[a], self.slot_of[b]],
                 );
-                let o = it.next().unwrap();
-                let av = it.next().unwrap();
-                let bv = it.next().unwrap();
                 for i in 0..lo {
-                    o[i] = av[i] * bv[i];
+                    o[i] = ins[0][i] * ins[1][i];
                 }
             }
             Op::SwiGLU { gate, up, out } => {
-                // Slot buffers can be larger than the value (the planner sizes a
-                // reused slot to its biggest occupant), so truncate to value_len.
                 let lo = self.value_len[out];
-                let mut it = disjoint_mut(
+                let (o, ins) = out_and_ins(
                     &mut self.arena,
-                    &[self.slot_of[out], self.slot_of[gate], self.slot_of[up]],
+                    self.slot_of[out],
+                    &[self.slot_of[gate], self.slot_of[up]],
                 );
-                let o = it.next().unwrap();
-                let g = it.next().unwrap();
-                let u = it.next().unwrap();
-                kernels::swiglu(&g[..lo], &u[..lo], &mut o[..lo]);
+                kernels::swiglu(&ins[0][..lo], &ins[1][..lo], &mut o[..lo]);
             }
             Op::Add { a, b, out } => {
                 let lo = self.value_len[out];
-                let mut it = disjoint_mut(
+                let (o, ins) = out_and_ins(
                     &mut self.arena,
-                    &[self.slot_of[out], self.slot_of[a], self.slot_of[b]],
+                    self.slot_of[out],
+                    &[self.slot_of[a], self.slot_of[b]],
                 );
-                let o = it.next().unwrap();
-                let av = it.next().unwrap();
-                let bv = it.next().unwrap();
                 for i in 0..lo {
-                    o[i] = av[i] + bv[i];
+                    o[i] = ins[0][i] + ins[1][i];
                 }
             }
             Op::Rope { x, n_heads, head_dim, theta, out } => {
                 let lx = self.value_len[x];
-                let mut it = disjoint_mut(&mut self.arena, &[self.slot_of[out], self.slot_of[x]]);
-                let o = it.next().unwrap();
-                let xs = it.next().unwrap();
-                o[..lx].copy_from_slice(&xs[..lx]);
+                let (o, ins) = out_and_ins(&mut self.arena, self.slot_of[out], &[self.slot_of[x]]);
+                o[..lx].copy_from_slice(&ins[0][..lx]);
                 kernels::rope(&mut o[..lx], n_heads, head_dim, pos, theta);
             }
             Op::Attention { q, k, v, layer, n_head, n_kv, head_dim, out } => {
@@ -175,22 +160,21 @@ impl<'a> GraphRuntime<'a> {
                     self.value_len[v],
                     self.value_len[out],
                 );
-                let mut it = disjoint_mut(
+                let (outb, ins) = out_and_ins(
                     &mut self.arena,
-                    &[self.slot_of[out], self.slot_of[q], self.slot_of[k], self.slot_of[v]],
+                    self.slot_of[out],
+                    &[self.slot_of[q], self.slot_of[k], self.slot_of[v]],
                 );
-                let outb = it.next().unwrap();
-                let qb = it.next().unwrap();
-                let kb = it.next().unwrap();
-                let vb = it.next().unwrap();
-                let qv = &qb[..lq];
+                let qv = &ins[0][..lq];
+                let kvec = &ins[1][..lk];
+                let vvec = &ins[2][..lv];
                 let outv = &mut outb[..lo];
 
                 let kc = &mut self.k_cache[layer];
                 let vc = &mut self.v_cache[layer];
                 let base = pos * kv_dim;
-                kc[base..base + kv_dim].copy_from_slice(&kb[..lk]);
-                vc[base..base + kv_dim].copy_from_slice(&vb[..lv]);
+                kc[base..base + kv_dim].copy_from_slice(kvec);
+                vc[base..base + kv_dim].copy_from_slice(vvec);
 
                 let scores = &mut self.scores;
                 for h in 0..n_head {
@@ -221,22 +205,28 @@ impl<'a> GraphRuntime<'a> {
     }
 }
 
-/// Borrow several arena slots mutably at once. Sound because the caller only ever
-/// passes pairwise-distinct slot indices (the memory planner's invariant).
-fn disjoint_mut<'x>(
+/// Borrow one output arena slot mutably plus several input slots immutably.
+///
+/// Sound because the memory planner guarantees `out` differs from every entry in
+/// `ins` (an op never writes a slot it is reading), so the `&mut` output never
+/// overlaps the `&` inputs. The input slices may alias each other, which is fine
+/// since they are immutable.
+fn out_and_ins<'x>(
     arena: &'x mut [Vec<f32>],
-    slots: &[usize],
-) -> impl Iterator<Item = &'x mut [f32]> {
-    #[cfg(debug_assertions)]
-    for i in 0..slots.len() {
-        for j in i + 1..slots.len() {
-            debug_assert_ne!(slots[i], slots[j], "memory planner produced aliasing slots");
-        }
-    }
+    out: usize,
+    ins: &[usize],
+) -> (&'x mut [f32], Vec<&'x [f32]>) {
+    debug_assert!(
+        !ins.contains(&out),
+        "memory planner produced an output slot that aliases an input slot"
+    );
     let base = arena.as_mut_ptr();
-    let collected: Vec<&'x mut [f32]> = slots
-        .iter()
-        .map(|&s| unsafe { (*base.add(s)).as_mut_slice() })
-        .collect();
-    collected.into_iter()
+    // SAFETY: `out` is distinct from every index in `ins`, so the mutable borrow of
+    // slot `out` does not overlap any of the shared borrows; the shared borrows may
+    // overlap each other, which is permitted.
+    unsafe {
+        let o = (*base.add(out)).as_mut_slice();
+        let is = ins.iter().map(|&s| (*base.add(s)).as_slice()).collect();
+        (o, is)
+    }
 }
