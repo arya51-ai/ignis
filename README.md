@@ -1,21 +1,21 @@
 # Ignis
 
-A from-scratch LLM inference engine, written in Rust, with a real tensor-graph
-compiler at its core.
+Ignis is a from-scratch LLM inference engine written in Rust, with a real
+tensor-graph compiler at its core.
 
-Ignis loads a quantized open-weights model straight from a GGUF file and runs it
-end to end: it parses the container, dequantizes the weights on the fly, runs the
-full transformer forward pass, and streams tokens out of its own byte-level BPE
+It loads a quantized open-weights model straight from a GGUF file and runs it end
+to end. It parses the container, dequantizes the weights on the fly, runs the full
+transformer forward pass, and streams tokens out of its own byte-level BPE
 tokenizer. There is no PyTorch, no ggml, no ONNX, no BLAS. Every layer of the
 stack (the GGUF reader, the quantized kernels, the attention math, the tokenizer,
-and the graph compiler) is implemented here directly.
+and the graph compiler) is written here by hand.
 
-The point of the project is the middle layer most inference demos skip: instead of
-running the model as a hand-written sequence of function calls, Ignis lowers the
-forward pass to a small intermediate representation, runs two optimization passes
-over it (operator fusion and liveness-based memory planning), and then executes
-the optimized plan. It is, in miniature, what a production inference engine like
-ggml or TensorRT does, and what a normal optimizing compiler does to a program.
+The part I care about most is the layer most inference demos skip. Instead of
+running the model as a fixed sequence of function calls, Ignis lowers the forward
+pass into a small intermediate representation, runs two optimization passes over
+it (operator fusion and liveness-based memory planning), and then executes the
+optimized plan. That is, in miniature, what a production engine like ggml or
+TensorRT does, and what an optimizing compiler does to a program.
 
 ```
 $ ignis run -m models/qwen2.5-0.5b-instruct-q8_0.gguf \
